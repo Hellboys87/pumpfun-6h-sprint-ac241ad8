@@ -8,19 +8,15 @@
 //
 // Strategy in one paragraph: watch every mint created inside the window via
 // the TradeEvents the batches carry, and buy a small fixed quote into young
-// coins whose recent flow is overwhelmingly net-buy (4:1 buy/sell quote, at
-// least 1.5 SOL of net buying, at least 2 SOL of gross buys over 12+ trades)
+// coins whose recent flow is overwhelmingly net-buy (3:1 buy/sell quote, at
+// least 1 SOL of net buying, at least 2 SOL of gross buys over 10+ trades)
 // while their real SOL reserve is in a healthy early band and the price has
-// not already run 2.5x from creation. Selectivity is the whole edge: an
+// not already run 3x from creation. Selectivity is the whole edge: an
 // earlier loose version traded 500+ coins at a 25% win rate and bled fees,
-// and a stricter one still lost because a fixed +26% take-profit amputated
-// exactly the rare 3-10x runners that must pay for the many small losers.
-// So exits are asymmetric now: no fixed take-profit at all — once a
-// position is up +30%, its peak proceeds are tracked and the whole
-// position is sold when proceeds fall back to 73% of that peak, banking
-// whatever the run gives; a +400% ceiling banks a parabolic move outright.
-// Losses stay boring: a -12% stop-loss, a 450-slot time stop, or the coin's
-// recent flow flipping net-negative all close the position. Positions are tiny next to the 10 SOL bankroll, at
+// so this version would rather take a few dozen strong setups. Ride the
+// position only briefly: sell everything on a take-profit (+26%), a
+// stop-loss (-11%), a 300-slot time stop, or when the coin's recent flow
+// flips net-negative. Positions are tiny next to the 10 SOL bankroll, at
 // most five are open at once, and no mint is ever re-bought after a round
 // trip, so even the stricter filter comfortably builds the 20-coin
 // round-trip count the guardrails ask for while drawdown stays a rounding
@@ -35,68 +31,56 @@ import { createInterface } from 'node:readline';
 // ---------------------------------------------------------------------------
 // Tunables (lamports are SOL * 1e9; slots are Solana slots, ~0.4 s each).
 
-/** Fixed buy size before the reserve cap clamps it: 0.05 SOL. Bumped from
- *  0.04: entries are rarer and stricter now, so each one carries a bit more
- *  size to clear curve + tx fees, while the 0.5 SOL exposure cap still
- *  bounds the whole book. */
-const TARGET_BUY_LAMPORTS = 50_000_000n;
+/** Fixed buy size before the reserve cap clamps it: 0.04 SOL. Sized a bit
+ *  above the 0.03 SOL floor so each round trip clears curve + tx fees with
+ *  room to spare; with far fewer, stricter entries the fee drag per trade
+ *  matters more than squeezing in extra positions. */
+const TARGET_BUY_LAMPORTS = 40_000_000n;
 /** Never let one buy exceed this share of the per-reply reserve cap. */
 const CAP_SAFETY_BPS = 9_000n; // 90% of the cap
 /** Smallest buy worth sending: below the 0.01 SOL round-trip floor is dust. */
 const MIN_BUY_LAMPORTS = 20_000_000n;
-/** Real SOL reserve band for entries: 8 SOL .. 80 SOL. The floor was raised
- *  from 5 SOL: sub-8-SOL reserves are dust coins whose flow signal is mostly
+/** Real SOL reserve band for entries: 5 SOL .. 80 SOL. The floor was raised
+ *  from 2 SOL: sub-5-SOL reserves are dust coins whose flow signal is mostly
  *  fee-churn noise, and they were a steady source of negative-expectancy
  *  round trips. */
-const MIN_RESERVE_LAMPORTS = 8_000_000_000n;
+const MIN_RESERVE_LAMPORTS = 5_000_000_000n;
 const MAX_RESERVE_LAMPORTS = 80_000_000_000n;
 /** A mint is only "young" for this many slots after its CreateEvent. */
 const MAX_COIN_AGE_SLOTS = 2_000;
 /** Flow is judged over the trades of the last this many slots. */
 const FLOW_WINDOW_SLOTS = 120;
 /** Minimum number of trades inside the flow window before flow means much.
- *  Raised from 10: a handful of trades is too easy for one wallet to fake. */
-const MIN_WINDOW_TRADES = 12;
+ *  Raised from 6: a handful of trades is too easy for one wallet to fake. */
+const MIN_WINDOW_TRADES = 10;
 /** Minimum total buy quote inside the flow window: 2 SOL. */
 const MIN_WINDOW_BUY_LAMPORTS = 2_000_000_000n;
 /** Buy quote must beat sell quote by at least this ratio inside the window.
- *  Raised from 3:1 to 4:1 — only one-sided demand counts as momentum. */
-const FLOW_BUY_RATIO_NUM = 4n;
+ *  Raised from 2:1 to 3:1 — only one-sided demand counts as momentum. */
+const FLOW_BUY_RATIO_NUM = 3n;
 const FLOW_BUY_RATIO_DEN = 1n;
 /** Net buy quote (buys minus sells) inside the window must also clear this
- *  absolute floor: 1.5 SOL. A 4:1 ratio on dust volume (0.03 SOL of buys
+ *  absolute floor: 1 SOL. A 3:1 ratio on dust volume (0.03 SOL of buys
  *  against 0.01 SOL of sells) is not conviction, and ratio-only gating let
  *  exactly those thin windows through. */
-const MIN_WINDOW_NET_BUY_LAMPORTS = 1_500_000_000n;
+const MIN_WINDOW_NET_BUY_LAMPORTS = 1_000_000_000n;
 /** Skip coins whose price already ran past this multiple of the create price.
- *  Lowered from 3x to 2.5x: entries after a big first impulse were the
- *  chronic losers, bought at the top with no room left to ride. Kept as a
- *  NUM/DEN pair so the compare stays exact integer arithmetic. */
-const MAX_PRICE_MULTIPLE_NUM = 5n;
-const MAX_PRICE_MULTIPLE_DEN = 2n;
-/** Runner arm: once estimated proceeds reach entry cost * 130 / 100 the
- *  trailing exit arms and the position's peak proceeds start to matter.
- *  Below +30% a dip is just noise on a young coin, so nothing trails. */
-const TRAIL_ARM_NUM = 130n;
-/** Trailing exit: once armed, sell when proceeds fall to this share of the
- *  peak proceeds (73 / 100). The give-back band is wide enough to survive
- *  ordinary pullbacks inside a real run, tight enough to bank most of it. */
-const TRAIL_KEEP_NUM = 73n;
-/** Ceiling exit: proceeds at entry cost * 500 / 100 (+400%) bank outright —
- *  a move that vertical rarely keeps going, and the trailing band would
- *  give back too much of it on the way down. */
-const CEILING_NUM = 500n;
-/** Stop loss: estimated sell proceeds fall to entry cost * 88 / 100 (-12%).
- *  Slow bleeders give back more than the winners make; cutting early also
- *  frees the slot sooner. The runner exit, not the stop, is what changed
- *  the payoff shape — the stop stays in the same tight band as before. */
-const STOP_LOSS_NUM = 88n;
+ *  Lowered from 5x to 3x: entries after a 3x+ run were the chronic losers,
+ *  bought at the top of the first impulse with no room left to ride. */
+const MAX_PRICE_MULTIPLE = 3n;
+/** Take profit: estimated sell proceeds reach entry cost * 126 / 100.
+ *  Banked earlier than the old +35%: with a -11% stop the payoff pair only
+ *  needs a ~30% win rate to break even before fees, instead of ~34%. */
+const TAKE_PROFIT_NUM = 126n;
+/** Stop loss: estimated sell proceeds fall to entry cost * 89 / 100.
+ *  Tightened from -18% to -11%: slow bleeders were giving back more than
+ *  the winners made; cutting earlier also frees the slot sooner. */
+const STOP_LOSS_NUM = 89n;
 const RATIO_DEN = 100n;
-/** Time stop: leave after this many slots in the position. Extended from
- *  300 to 450: the trailing exit now does the profit-taking, so a runner
- *  that is still climbing gets room to climb; the stop only evicts
- *  positions whose momentum stalled without ever arming the trail. */
-const TIME_STOP_SLOTS = 450;
+/** Time stop: leave after this many slots in the position. Halved from 600
+ *  so capital recycles into only the strongest fresh setups instead of
+ *  sitting in coins whose momentum already stalled. */
+const TIME_STOP_SLOTS = 300;
 /** Total open exposure (cost + pending buys) is kept under 0.5 SOL. */
 const MAX_EXPOSURE_LAMPORTS = 500_000_000n;
 /** Slippage guard sent on every order: effectively none (fills are priced by
@@ -218,9 +202,6 @@ interface MyPosition {
   /** Numerator of the fraction of the position to offer per sell (starts at
    *  100; a max_order_size reject on a sell lowers it so the retry fits). */
   sellPercent: bigint;
-  /** Highest estimated sell proceeds seen for this position so far; the
-   *  trailing exit measures the current proceeds against this peak. */
-  peakProceeds: bigint;
 }
 
 const mints = new Map<string, MintState>();
@@ -336,7 +317,7 @@ function applyFill(fill: FillMsg): void {
   if (fill.status === 'filled' && fill.side === 'buy') {
     const meta = myPositions.get(fill.mint);
     if (meta === undefined) {
-      myPositions.set(fill.mint, { entrySlot: fill.slot, sellPercent: 100n, peakProceeds: 0n });
+      myPositions.set(fill.mint, { entrySlot: fill.slot, sellPercent: 100n });
     }
   }
   if (fill.status === 'filled' && fill.side === 'sell') {
@@ -388,7 +369,7 @@ function decide(batch: BatchMsg): OrderOut[] {
   }
   for (const mint of held.keys()) {
     if (!myPositions.has(mint)) {
-      myPositions.set(mint, { entrySlot: slot, sellPercent: 100n, peakProceeds: 0n });
+      myPositions.set(mint, { entrySlot: slot, sellPercent: 100n });
     }
   }
 
@@ -413,15 +394,12 @@ function decide(batch: BatchMsg): OrderOut[] {
     const vq = st.markVq ?? st.vq;
     const vt = st.markVt ?? st.vt;
     const proceeds = sellProceeds(tokens, vq, vt);
-    if (proceeds > meta.peakProceeds) meta.peakProceeds = proceeds;
     const flow = windowFlow(st, slot);
-    const ceiling = cost > 0n && proceeds * RATIO_DEN >= cost * CEILING_NUM;
-    const trailArmed = cost > 0n && meta.peakProceeds * RATIO_DEN >= cost * TRAIL_ARM_NUM;
-    const trailExit = trailArmed && proceeds * RATIO_DEN <= meta.peakProceeds * TRAIL_KEEP_NUM;
+    const takeProfit = proceeds * RATIO_DEN >= cost * TAKE_PROFIT_NUM;
     const stopLoss = cost > 0n && proceeds * RATIO_DEN <= cost * STOP_LOSS_NUM;
     const timeStop = slot - meta.entrySlot >= TIME_STOP_SLOTS;
     const flowFlip = flow.count >= 3 && flow.sells > flow.buys;
-    if (ceiling || trailExit || stopLoss || timeStop || flowFlip) {
+    if (takeProfit || stopLoss || timeStop || flowFlip) {
       const amount = (tokens * meta.sellPercent) / 100n;
       if (amount > 0n) {
         const id = nextClientId('sell');
@@ -448,7 +426,7 @@ function decide(batch: BatchMsg): OrderOut[] {
     if (slot - st.createdSlot > MAX_COIN_AGE_SLOTS) continue;
     if (st.rq < MIN_RESERVE_LAMPORTS || st.rq > MAX_RESERVE_LAMPORTS) continue;
     // Already ran too far from the create price? (cross-multiplied compare)
-    if (st.createVt > 0n && st.vt > 0n && st.vq * st.createVt * MAX_PRICE_MULTIPLE_DEN > st.createVq * st.vt * MAX_PRICE_MULTIPLE_NUM) continue;
+    if (st.createVt > 0n && st.vt > 0n && st.vq * st.createVt > st.createVq * st.vt * MAX_PRICE_MULTIPLE) continue;
     const flow = windowFlow(st, slot);
     if (flow.count < MIN_WINDOW_TRADES) continue;
     if (flow.buys < MIN_WINDOW_BUY_LAMPORTS) continue;
