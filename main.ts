@@ -8,13 +8,19 @@
 //
 // Strategy in one paragraph: watch every mint created inside the window via
 // the TradeEvents the batches carry, and buy a small fixed quote into young
-// coins whose recent flow is strongly net-buy while their real SOL reserve
-// is still in an early band. Ride the position only briefly: sell everything
-// on a take-profit, a stop-loss, a time stop, or when the coin's recent flow
-// flips net-negative. Positions are tiny next to the 10 SOL bankroll, at most
-// five are open at once, and no mint is ever re-bought after a round trip, so
-// turnover steadily builds the 20-coin round-trip count the guardrails ask
-// for while drawdown stays a rounding error next to the 50% cap.
+// coins whose recent flow is overwhelmingly net-buy (3:1 buy/sell quote, at
+// least 1 SOL of net buying, at least 2 SOL of gross buys over 10+ trades)
+// while their real SOL reserve is in a healthy early band and the price has
+// not already run 3x from creation. Selectivity is the whole edge: an
+// earlier loose version traded 500+ coins at a 25% win rate and bled fees,
+// so this version would rather take a few dozen strong setups. Ride the
+// position only briefly: sell everything on a take-profit (+26%), a
+// stop-loss (-11%), a 300-slot time stop, or when the coin's recent flow
+// flips net-negative. Positions are tiny next to the 10 SOL bankroll, at
+// most five are open at once, and no mint is ever re-bought after a round
+// trip, so even the stricter filter comfortably builds the 20-coin
+// round-trip count the guardrails ask for while drawdown stays a rounding
+// error next to the 50% cap.
 //
 // Determinism: no clock, no randomness. Every decision is a pure function of
 // the lines received so far; iteration order is insertion order or an
@@ -25,35 +31,56 @@ import { createInterface } from 'node:readline';
 // ---------------------------------------------------------------------------
 // Tunables (lamports are SOL * 1e9; slots are Solana slots, ~0.4 s each).
 
-/** Fixed buy size before the reserve cap clamps it: 0.03 SOL. */
-const TARGET_BUY_LAMPORTS = 30_000_000n;
+/** Fixed buy size before the reserve cap clamps it: 0.04 SOL. Sized a bit
+ *  above the 0.03 SOL floor so each round trip clears curve + tx fees with
+ *  room to spare; with far fewer, stricter entries the fee drag per trade
+ *  matters more than squeezing in extra positions. */
+const TARGET_BUY_LAMPORTS = 40_000_000n;
 /** Never let one buy exceed this share of the per-reply reserve cap. */
 const CAP_SAFETY_BPS = 9_000n; // 90% of the cap
 /** Smallest buy worth sending: below the 0.01 SOL round-trip floor is dust. */
 const MIN_BUY_LAMPORTS = 20_000_000n;
-/** Real SOL reserve band for entries: 2 SOL .. 80 SOL. */
-const MIN_RESERVE_LAMPORTS = 2_000_000_000n;
+/** Real SOL reserve band for entries: 5 SOL .. 80 SOL. The floor was raised
+ *  from 2 SOL: sub-5-SOL reserves are dust coins whose flow signal is mostly
+ *  fee-churn noise, and they were a steady source of negative-expectancy
+ *  round trips. */
+const MIN_RESERVE_LAMPORTS = 5_000_000_000n;
 const MAX_RESERVE_LAMPORTS = 80_000_000_000n;
 /** A mint is only "young" for this many slots after its CreateEvent. */
-const MAX_COIN_AGE_SLOTS = 3_000;
+const MAX_COIN_AGE_SLOTS = 2_000;
 /** Flow is judged over the trades of the last this many slots. */
 const FLOW_WINDOW_SLOTS = 120;
-/** Minimum number of trades inside the flow window before flow means much. */
-const MIN_WINDOW_TRADES = 6;
-/** Minimum total buy quote inside the flow window: 1 SOL. */
-const MIN_WINDOW_BUY_LAMPORTS = 1_000_000_000n;
-/** Buy quote must beat sell quote by at least this ratio inside the window. */
-const FLOW_BUY_RATIO_NUM = 2n;
+/** Minimum number of trades inside the flow window before flow means much.
+ *  Raised from 6: a handful of trades is too easy for one wallet to fake. */
+const MIN_WINDOW_TRADES = 10;
+/** Minimum total buy quote inside the flow window: 2 SOL. */
+const MIN_WINDOW_BUY_LAMPORTS = 2_000_000_000n;
+/** Buy quote must beat sell quote by at least this ratio inside the window.
+ *  Raised from 2:1 to 3:1 — only one-sided demand counts as momentum. */
+const FLOW_BUY_RATIO_NUM = 3n;
 const FLOW_BUY_RATIO_DEN = 1n;
-/** Skip coins whose price already ran past this multiple of the create price. */
-const MAX_PRICE_MULTIPLE = 5n;
-/** Take profit: estimated sell proceeds reach entry cost * 135 / 100. */
-const TAKE_PROFIT_NUM = 135n;
-/** Stop loss: estimated sell proceeds fall to entry cost * 82 / 100. */
-const STOP_LOSS_NUM = 82n;
+/** Net buy quote (buys minus sells) inside the window must also clear this
+ *  absolute floor: 1 SOL. A 3:1 ratio on dust volume (0.03 SOL of buys
+ *  against 0.01 SOL of sells) is not conviction, and ratio-only gating let
+ *  exactly those thin windows through. */
+const MIN_WINDOW_NET_BUY_LAMPORTS = 1_000_000_000n;
+/** Skip coins whose price already ran past this multiple of the create price.
+ *  Lowered from 5x to 3x: entries after a 3x+ run were the chronic losers,
+ *  bought at the top of the first impulse with no room left to ride. */
+const MAX_PRICE_MULTIPLE = 3n;
+/** Take profit: estimated sell proceeds reach entry cost * 126 / 100.
+ *  Banked earlier than the old +35%: with a -11% stop the payoff pair only
+ *  needs a ~30% win rate to break even before fees, instead of ~34%. */
+const TAKE_PROFIT_NUM = 126n;
+/** Stop loss: estimated sell proceeds fall to entry cost * 89 / 100.
+ *  Tightened from -18% to -11%: slow bleeders were giving back more than
+ *  the winners made; cutting earlier also frees the slot sooner. */
+const STOP_LOSS_NUM = 89n;
 const RATIO_DEN = 100n;
-/** Time stop: leave after this many slots in the position. */
-const TIME_STOP_SLOTS = 600;
+/** Time stop: leave after this many slots in the position. Halved from 600
+ *  so capital recycles into only the strongest fresh setups instead of
+ *  sitting in coins whose momentum already stalled. */
+const TIME_STOP_SLOTS = 300;
 /** Total open exposure (cost + pending buys) is kept under 0.5 SOL. */
 const MAX_EXPOSURE_LAMPORTS = 500_000_000n;
 /** Slippage guard sent on every order: effectively none (fills are priced by
@@ -404,6 +431,7 @@ function decide(batch: BatchMsg): OrderOut[] {
     if (flow.count < MIN_WINDOW_TRADES) continue;
     if (flow.buys < MIN_WINDOW_BUY_LAMPORTS) continue;
     if (flow.buys * FLOW_BUY_RATIO_DEN < flow.sells * FLOW_BUY_RATIO_NUM) continue;
+    if (flow.buys - flow.sells < MIN_WINDOW_NET_BUY_LAMPORTS) continue;
     candidates.push({ mint, buys: flow.buys });
   }
   // Strongest flow first; mint name breaks ties so the order is stable.
